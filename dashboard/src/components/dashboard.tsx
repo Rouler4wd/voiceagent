@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import { Header } from "./header";
 import { Waveform } from "./waveform";
 import { Transcript } from "./transcript";
-import type { Suggestion, TranscriptLine } from "@/lib/types";
+import type { AgentTaskProposal, Suggestion, TranscriptLine } from "@/lib/types";
 
 const RightRail = dynamic(
   () => import("./right-rail").then((m) => m.RightRail),
@@ -46,6 +46,11 @@ function genPairingCode(): string {
 
 const MAX_SUGGESTIONS = 8;
 const ANALYZE_DEBOUNCE_MS = 1200;
+const MAX_PROPOSALS = 4;
+// Memory extraction runs on batches: after a lull, or as soon as the batch
+// is big enough — cheap enough to run continuously, big enough for context.
+const EXTRACT_DEBOUNCE_MS = 6000;
+const EXTRACT_BATCH_SIZE = 4;
 
 export function Dashboard() {
   const [isRecording, setIsRecording] = useState(false);
@@ -53,6 +58,8 @@ export function Dashboard() {
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [interim, setInterim] = useState("");
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [proposals, setProposals] = useState<AgentTaskProposal[]>([]);
+  const [memoryRefreshKey, setMemoryRefreshKey] = useState(0);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [supported, setSupported] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -81,6 +88,11 @@ export function Dashboard() {
     null
   );
   const seenUrlsRef = useRef<Set<string>>(new Set());
+  const extractQueueRef = useRef<Array<{ speaker: string; text: string; ts: number }>>(
+    []
+  );
+  const extractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenTasksRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const Ctor =
@@ -94,6 +106,43 @@ export function Dashboard() {
     return () => clearInterval(id);
   }, [isRecording]);
 
+  // Ship queued transcript lines to the memory extractor; Gemini distills
+  // durable facts (people, places, foods, plans) into the SQLite store.
+  const runExtraction = useCallback(async () => {
+    const batch = extractQueueRef.current.splice(0);
+    if (batch.length === 0) return;
+    try {
+      const res = await fetch("/api/memory/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lines: batch }),
+      });
+      if (!res.ok) return;
+      const data: { saved?: unknown[]; reinforced?: unknown[] } = await res.json();
+      if ((data.saved?.length ?? 0) + (data.reinforced?.length ?? 0) > 0) {
+        setMemoryRefreshKey((k) => k + 1);
+      }
+    } catch {
+      // extraction is best-effort; lines were already logged in the transcript
+    }
+  }, []);
+
+  const queueExtraction = useCallback(
+    (speaker: string, text: string) => {
+      extractQueueRef.current.push({ speaker, text, ts: Date.now() });
+      if (extractTimerRef.current) clearTimeout(extractTimerRef.current);
+      if (extractQueueRef.current.length >= EXTRACT_BATCH_SIZE) {
+        void runExtraction();
+      } else {
+        extractTimerRef.current = setTimeout(
+          () => void runExtraction(),
+          EXTRACT_DEBOUNCE_MS
+        );
+      }
+    },
+    [runExtraction]
+  );
+
   const runAnalysis = useCallback(async () => {
     const payload = pendingAnalysisRef.current;
     if (!payload) return;
@@ -105,7 +154,26 @@ export function Dashboard() {
         body: JSON.stringify(payload),
       });
       if (!res.ok) return;
-      const data: { suggestions?: Array<Partial<Suggestion>> } = await res.json();
+      const data: {
+        suggestions?: Array<Partial<Suggestion>>;
+        agentTask?: { task: string; label: string } | null;
+      } = await res.json();
+
+      // A spoken directive ("book me a flight…") becomes an agent proposal.
+      if (
+        data.agentTask?.task &&
+        !seenTasksRef.current.has(data.agentTask.task)
+      ) {
+        seenTasksRef.current.add(data.agentTask.task);
+        const proposal: AgentTaskProposal = {
+          id: uid(),
+          task: data.agentTask.task,
+          label: data.agentTask.label,
+          createdAt: Date.now(),
+        };
+        setProposals((prev) => [proposal, ...prev].slice(0, MAX_PROPOSALS));
+      }
+
       if (!Array.isArray(data.suggestions)) return;
       const fresh: Suggestion[] = [];
       for (const s of data.suggestions) {
@@ -159,8 +227,9 @@ export function Dashboard() {
         .map((l) => `${l.speaker}: ${l.text}`)
         .join("\n");
       scheduleAnalysis(clean, recent);
+      queueExtraction(speaker, clean);
     },
-    [scheduleAnalysis]
+    [scheduleAnalysis, queueExtraction]
   );
 
   // Live-listen for transcripts pushed from the paired phone via SSE. The phone is
@@ -200,13 +269,19 @@ export function Dashboard() {
       clearTimeout(analyzeTimerRef.current);
       analyzeTimerRef.current = null;
     }
+    // Flush any lines still waiting for memory extraction.
+    if (extractTimerRef.current) {
+      clearTimeout(extractTimerRef.current);
+      extractTimerRef.current = null;
+    }
+    void runExtraction();
     setStream((s) => {
       s?.getTracks().forEach((t) => t.stop());
       return null;
     });
     setInterim("");
     setIsRecording(false);
-  }, []);
+  }, [runExtraction]);
 
   const start = useCallback(async () => {
     setError(null);
@@ -238,31 +313,15 @@ export function Dashboard() {
 
     rec.onresult = (event) => {
       let pending = "";
-      const linesToCommit: string[] = [];
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const r = event.results[i];
         const text = r[0].transcript.trim();
         if (r.isFinal) {
-          if (text) linesToCommit.push(text);
+          // Same pipeline as phone lines: transcript + analysis + memory.
+          if (text) commitLineRef.current("You", text);
         } else {
           pending += r[0].transcript;
         }
-      }
-      if (linesToCommit.length) {
-        const newLines: TranscriptLine[] = linesToCommit.map((t) => ({
-          id: uid(),
-          ts: nowTs(),
-          speaker: "You",
-          text: t,
-          isFinal: true,
-        }));
-        linesRef.current = [...linesRef.current, ...newLines];
-        setLines(linesRef.current);
-        const recent = linesRef.current
-          .slice(-6)
-          .map((l) => `${l.speaker}: ${l.text}`)
-          .join("\n");
-        scheduleAnalysis(linesToCommit[linesToCommit.length - 1], recent);
       }
       setInterim(pending);
     };
@@ -301,7 +360,7 @@ export function Dashboard() {
     }
     recognitionRef.current = rec;
     setIsRecording(true);
-  }, [scheduleAnalysis]);
+  }, []);
 
   const toggle = useCallback(() => {
     if (isRecording) stop();
@@ -356,7 +415,14 @@ export function Dashboard() {
           </div>
         </section>
 
-        <RightRail suggestions={suggestions} />
+        <RightRail
+          suggestions={suggestions}
+          proposals={proposals}
+          onDismissProposal={(id) =>
+            setProposals((prev) => prev.filter((p) => p.id !== id))
+          }
+          memoryRefreshKey={memoryRefreshKey}
+        />
       </div>
     </main>
   );

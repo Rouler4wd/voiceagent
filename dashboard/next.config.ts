@@ -2,6 +2,9 @@ import type { NextConfig } from "next";
 import path from "path";
 
 const nextConfig: NextConfig = {
+  // Native/runtime-heavy packages the bundler must leave as plain require()s:
+  // better-sqlite3 loads a .node addon, playwright spawns real browsers.
+  serverExternalPackages: ["better-sqlite3", "playwright", "playwright-core"],
   turbopack: {
     // Pin the workspace root to this project. Without this, Turbopack infers the
     // root from the nearest lockfile and a stray ~/package-lock.json makes it pick

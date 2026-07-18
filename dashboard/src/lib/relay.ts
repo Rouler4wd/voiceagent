@@ -16,7 +16,7 @@ fs.mkdirSync(DIR, { recursive: true });
 const globalRelay = globalThis as typeof globalThis & {
   __auralRelayListeners?: Map<string, Set<EntryListener>>;
 };
-const listeners =
+const listeners: Map<string, Set<EntryListener>> =
   globalRelay.__auralRelayListeners ??
   (globalRelay.__auralRelayListeners = new Map());
 
