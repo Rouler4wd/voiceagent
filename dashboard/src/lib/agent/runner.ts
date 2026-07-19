@@ -20,12 +20,12 @@ import {
  */
 
 const MAX_STEPS = 24;
-const AGENT_MODEL = process.env.AGENT_MODEL ?? "gemini-2.5-flash";
+const AGENT_MODEL = process.env.AGENT_MODEL ?? "gemini-flash-latest";
 
 const AGENT_SYSTEM = `You are Aural Agent: a browsing agent acting for the user of a voice assistant. You control a real Chromium browser through tools.
 
 Method:
-1. If user context might matter (home city, preferred airline, budget, diet), call memory_lookup first and use what you learn.
+1. If user context might matter (home city, preferred airline, budget, diet), call memory_lookup ONCE with a broad query. It returns everything relevant in one shot — repeating it with different phrasings returns the same memories. If a detail isn't there, the user never said it: proceed with a sensible default (e.g. leave the departure city to the site's auto-detection) and note the assumption in your summary.
 2. web_search to find the right site, then browser_goto the most promising result.
 3. Read snapshots carefully. Interact via element refs from the LATEST snapshot only — refs go stale after every action.
 4. If a page is a dead end (paywall, captcha, endless popups), go back or try another site rather than fighting it.
@@ -38,6 +38,33 @@ Hard rules:
 - Keep going until the task is done or clearly blocked; then call finish() exactly once with a concrete, specific summary.`;
 
 type EmitFn = (ev: AgentEvent) => void;
+
+/**
+ * Free-tier Gemini keys rate-limit aggressively; an agent loop burns requests
+ * fast. Retry 429s with growing waits instead of killing the whole run.
+ */
+async function sendWithRetry<T>(
+  emit: EmitFn,
+  isCancelled: () => boolean,
+  send: () => Promise<T>
+): Promise<T> {
+  const waits = [15_000, 30_000, 60_000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const rateLimited = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
+      if (!rateLimited || attempt >= waits.length || isCancelled()) throw e;
+      const wait = waits[attempt];
+      emit({
+        type: "status",
+        message: `Gemini rate limit hit — retrying in ${wait / 1000}s (free-tier keys are slow; a paid key fixes this)`,
+      });
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
 
 // Cancellation registry — the DELETE route flips the flag mid-run.
 const g = globalThis as typeof globalThis & {
@@ -97,7 +124,12 @@ export async function runAgent(opts: {
         return;
       }
 
-      const result = await chat.sendMessage(next);
+      const current = next;
+      const result = await sendWithRetry(
+        emit,
+        () => state.cancelled,
+        () => chat.sendMessage(current)
+      );
       const response = result.response;
 
       const thought = response.text().trim();

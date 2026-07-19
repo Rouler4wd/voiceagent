@@ -7,7 +7,10 @@ import { GoogleGenerativeAI } from "@google/generative-ai";
  * in keyword-only mode.
  */
 
-const EMBEDDING_MODEL = "text-embedding-004";
+// gemini-embedding-001 is the current GA embedding model; text-embedding-004
+// was retired for new API keys.
+const EMBEDDING_MODEL =
+  process.env.GEMINI_EMBEDDING_MODEL ?? "gemini-embedding-001";
 
 function client(): GoogleGenerativeAI | null {
   const key = process.env.GEMINI_API_KEY;

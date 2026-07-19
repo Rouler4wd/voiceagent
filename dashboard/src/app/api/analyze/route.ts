@@ -119,7 +119,8 @@ export async function POST(request: NextRequest) {
   try {
     const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({
-      model: "gemini-2.5-flash-lite",
+      // Alias tracks the newest flash-lite; pinned versions age out for new keys.
+      model: process.env.GEMINI_TEXT_MODEL ?? "gemini-flash-lite-latest",
       systemInstruction: SYSTEM_PROMPT,
       generationConfig: {
         responseMimeType: "application/json",
